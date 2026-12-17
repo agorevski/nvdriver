@@ -20,6 +20,7 @@ use crate::pci::{
     boot_dma_invalidated_for, nv_rs_pci_is_suspend_dma_revoked,
     nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
+use crate::rmapi_engine::DynamicBar1;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::gpu::gsp_rpc::{
@@ -2522,6 +2523,16 @@ impl Ga10xGpu {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
             self.disp_instmem_pa = 0;
         }
+        if let Err(error) = self.mem.restore_bar1_root() {
+            ga10x_gsp::error(
+                self.pci,
+                b"BAR1 root restore failed before GSP unload\0",
+                error as u64,
+                self.mem.info.bar1_pde,
+                0,
+                0,
+            );
+        }
         self.mem.fini();
         let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
@@ -2619,6 +2630,12 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// Only the published GSP session owns these mappings. Caller holds the RM node lock.
+pub(crate) fn dynamic_bar1_mem(gpu_id: u32) -> Option<&'static mut Ga10xMem> {
+    let mem = &mut get(gpu_id)?.mem;
+    mem.has_dynamic_bar1().then_some(mem)
 }
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
@@ -3069,6 +3086,9 @@ fn publish_heap_locked(gpu_id: u32) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
+        if g.mem.has_dynamic_bar1() {
+            crate::rmapi_node::dynamic_bar1_ready(gpu_id);
+        }
         start_client_heap_scrub(gpu_id, g, base, last);
     }
 }
@@ -3148,6 +3168,23 @@ pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
     )
 }
 
+// The slot no longer admits lookups. Revoke OS mappings without programming
+// a dying GPU, including when PM has already revoked access to BAR0.
+fn take_ending_gpu(slot: &Slot, gpu_id: u32) -> Option<Heap<Ga10xGpu>> {
+    // SAFETY: The node lock and ENDING state serialize UVM teardown.
+    unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+    let p = slot.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+    // Drain lock-decoupled pins before taking exclusive ownership.
+    crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+    // SAFETY: The swap took the slot's sole heap pointer and all fast pins have drained.
+    let mut h = unsafe { Heap::from_raw(p) }?;
+    if h.get().mem.has_dynamic_bar1() {
+        // SAFETY: Both teardown paths hold the node lock and the slot is detached.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+    }
+    Some(h)
+}
+
 fn end_with_restore(
     gpu_id: u32,
     removing: bool,
@@ -3162,19 +3199,13 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-            // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
-            // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
-            // tears down or frees `Ga10xGpu`.
-            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
             let mut pci_raw = ptr::null_mut();
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
-            if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+            if let Some(mut h) = take_ending_gpu(s, gpu_id) {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
@@ -3266,12 +3297,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
-            // quarantining/retiring `Ga10xGpu`.
-            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
-            if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+            if let Some(mut h) = take_ending_gpu(s, gpu_id) {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }
