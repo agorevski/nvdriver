@@ -65,12 +65,12 @@ checkouts differed. The runs did not retain variance, verify layer placement
 or hash the model shards. The rates do not establish a driver speedup.
 `llama-bench` measured throughput, not generated token equality.
 
-## Qwen4-35B-A3B: generated token comparison
+## Qwen4-35B-A3B: separate hardware-build check
 
-In a separate greedy decoding test, **all 64 generated token IDs matched
-in order** between [T] NVIDIA 580.196.07 and the nvdriver binary identified
-above. No tolerance was needed. The pre-fix nvdriver could not create a
-CUDA context, so the reference was stock NVIDIA, not the broken build.
+This comparison covers one prompt on the earlier hardware build only.
+It does **not** validate token equality on the rebased PR or the teardown
+changes made during review. The pre-fix driver could not create a CUDA
+context, so the reference was stock NVIDIA.
 
 Both guests used the same llama.cpp probe, a 512-token context, an equal
 layer split, a 64-token generation limit and this raw prompt (no chat template):
@@ -85,7 +85,12 @@ logs reported 42/42 layers offloaded, with 10,645.26 MiB of model buffers on
 CUDA0 and 11,012.53 MiB on CUDA1. Both guests exited with status 0 and
 unloaded cleanly. Host VFIO bindings did not change.
 
-The SHA-256 of each generated ID array (compact JSON, no whitespace) was
+| Guest | Run ID | Generated IDs |
+| --- | --- | ---: |
+| [T] NVIDIA 580.196.07 | `d4940a66461b49a78116780743cc58cf` | 64 |
+| nvdriver `ea91b9d7` | `c97508a11568407387626e6567cc7f41` | 64 |
+
+The two recorded arrays matched at all 64 positions. Their SHA-256
+(compact JSON, no whitespace) was
 `a832a79ed28d7dffc1b5c47be89fe7f40411110fc24b6c75c62a84d664a63351`.
-This checks one prompt up to the token limit, not logits, other prompts or
-the placement of layers in the earlier throughput runs.
+This check did not compare logits or measure throughput.

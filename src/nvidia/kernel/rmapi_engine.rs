@@ -24092,36 +24092,64 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    fn with_turing_bar1(fail_probe: bool, check: impl FnOnce(&MockPraminGuard, u64, u64)) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bar1Fault {
+        None,
+        Probe,
+        Rollback,
+        RestoreWrite,
+        RestoreRead,
+        RestoreInvalidate,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_turing_bar1(fault: Bar1Fault, check: impl FnOnce(&MockPraminGuard, u64, u64)) {
+        use crate::ga10x;
+        use crate::gsp_bringup::{nv_rs_gpu_pm_quarantine_state, PM_QUARANTINE_PERMANENT};
         #[cfg(feature = "host")]
         let _pool_lock = crate::rmapi_node::lock_test_engine_pool();
         let mock = MockPraminGuard::install();
-        let mut gsp = crate::ga10x_gsp::alloc_state().unwrap();
-        crate::ga10x::with_test_control_gpu(0x300, gsp.get(), || {
-            let mem = &mut crate::ga10x::get(0x300).unwrap().mem;
+        ga10x::with_test_owned_gpu(0x300, mock.pci(), || {
+            let mem = &mut ga10x::get(0x300).unwrap().mem;
             mem.fixture_bar1_pool(mock.pci());
             let root = mem.info.bar1_pde;
             let old = directory_pointer(0xb_f705_3000);
             mock.with(|m| {
                 m.write64(root, old);
                 m.bar1_bytes = Some(mem.bar1_size);
-                m.fail_bar1_read = fail_probe;
+                m.fail_bar1_read = fault == Bar1Fault::Probe;
+                if fault == Bar1Fault::Rollback {
+                    m.fail_tlb_remaining = 2;
+                }
             });
             let chip = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
             let result = mem.bar1_identity(chip);
-            assert_eq!(result, if fail_probe { Err(-5) } else { Ok(()) });
+            let failed_setup = matches!(fault, Bar1Fault::Probe | Bar1Fault::Rollback);
+            assert_eq!(result, if failed_setup { Err(-5) } else { Ok(()) });
             assert_eq!(mem.bar1_mapped, 0);
             assert!(mem.pt_window().is_none());
             assert!(!mem.bar1_pins_active());
-            assert_eq!(crate::rmapi_node::bar1_dynamic_active(0x300), !fail_probe);
-            if !fail_probe {
+            assert_eq!(crate::rmapi_node::bar1_dynamic_active(0x300), !failed_setup);
+            if !failed_setup {
                 crate::rmapi_node::dynamic_bar1_ready(0x300);
             }
             check(&mock, root, old);
-            let mem = &mut crate::ga10x::get(0x300).unwrap().mem;
-            mem.restore_bar1_root().unwrap();
+            let restored = ga10x::end(0x300, false);
+            if matches!(
+                fault,
+                Bar1Fault::RestoreWrite | Bar1Fault::RestoreRead | Bar1Fault::RestoreInvalidate
+            ) {
+                assert_eq!(restored, Err(-5));
+                assert!(ga10x::retry_retained_dma(0x300));
+                assert_eq!(ga10x::end(0x300, true), Err(-5));
+                assert_eq!(nv_rs_gpu_pm_quarantine_state(0x300), PM_QUARANTINE_PERMANENT);
+                return;
+            }
+            restored.unwrap();
             mock.with(|m| assert_eq!(m.read64(root), old));
-            mem.fini();
+            if fault == Bar1Fault::Rollback {
+                mock.with(|m| assert_eq!(m.tlb_flushes, 1));
+            }
         });
     }
 
@@ -24129,7 +24157,7 @@ mod tests {
     #[test]
     fn turing_dynamic_bar1_maps_high_vram_and_quarantines_failed_unmap() {
         use crate::rmapi_node::{bar1_dynamic_map_contiguous, bar1_dynamic_stats, bar1_dynamic_unmap};
-        with_turing_bar1(false, |mock, root, _| {
+        with_turing_bar1(Bar1Fault::None, |mock, root, _| {
             let gpu = 0x300;
             let before = bar1_dynamic_stats(gpu).unwrap();
             for fb in [0x11f3_f000, 0xb_e920_0000, u64::MAX] {
@@ -24171,7 +24199,7 @@ mod tests {
         use crate::rmapi_node::{bar1_dynamic_stats, memory_os::KernelOs};
         use nv_rs_core::rmapi::memory::OsMemory;
 
-        with_turing_bar1(false, |mock, _, _| {
+        with_turing_bar1(Bar1Fault::None, |mock, _, _| {
             let gpu = 0x300;
             let before = bar1_dynamic_stats(gpu).unwrap();
             let map = |fd| KernelOs.map_video_with_cookie(gpu, 0x11f4_0200, 512, false, fd);
@@ -24193,13 +24221,40 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn turing_dynamic_bar1_failed_loopback_restores_firmware_root() {
-        with_turing_bar1(true, |mock, root, old| {
+        with_turing_bar1(Bar1Fault::Probe, |mock, root, old| {
             mock.with(|m| {
                 assert_eq!(m.read64(root), old);
                 assert!(m.tlb_flushes >= 2);
             });
             assert_eq!(crate::rmapi_node::bar1_dynamic_stats(0x300), None);
         });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_failed_rollback_requires_restore() {
+        with_turing_bar1(Bar1Fault::Rollback, |mock, _, _| {
+            mock.with(|m| assert_eq!(m.tlb_flushes, 0));
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_failed_handoff_quarantines_slot() {
+        use Bar1Fault::{RestoreInvalidate, RestoreRead, RestoreWrite};
+        for fault in [RestoreWrite, RestoreRead, RestoreInvalidate] {
+            with_turing_bar1(fault, |mock, root, _| {
+                mock.with(|m| match fault {
+                    RestoreWrite => m.fail_write_phys = Some(root),
+                    RestoreRead => {
+                        m.fail_read_phys = Some(root);
+                        m.fail_read_remaining = 1;
+                    }
+                    RestoreInvalidate => m.fail_tlb_remaining = 1,
+                    _ => unreachable!(),
+                });
+            });
+        }
     }
 
     #[test]

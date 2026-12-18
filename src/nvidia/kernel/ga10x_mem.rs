@@ -142,7 +142,10 @@ pub(crate) struct Ga10xMem {
     pub bar1_mapped: u64,
     // Dynamic mappings never publish an identity extent, including to the scrubber.
     dyn_bar1: DynamicBar1Hw,
+    // An install can fail before the dynamic allocator is initialized. A zero root
+    // entry is valid, so track the restoration obligation independently.
     saved_bar1_root: u64,
+    bar1_restore_pending: bool,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
@@ -902,6 +905,10 @@ impl Ga10xMem {
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         // Before the root switch, no new directory can be visible to hardware.
         let r = build.map_err(|e| (e, Ok(()))).and_then(|()| {
+            if dynamic {
+                self.saved_bar1_root = old;
+                self.bar1_restore_pending = true;
+            }
             kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, |mem| {
                 if dynamic {
                     mem.dyn_bar1.init(vram, root, pd1)?;
@@ -916,6 +923,7 @@ impl Ga10xMem {
             self.dyn_bar1.clear_and_free();
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
+                self.bar1_restore_pending = false;
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -933,7 +941,6 @@ impl Ga10xMem {
             return Err(e);
         }
         if dynamic {
-            self.saved_bar1_root = old;
             crate::ga10x_gsp::note(
                 self.regs.0,
                 b"BAR1 window: dynamic (bytes, PD1, PD0, root)\0",
@@ -1025,14 +1032,15 @@ impl Ga10xMem {
     }
 
     /// Restore the firmware root before dropping this boot's private page tables.
-    pub fn restore_bar1_root(&self) -> Result<(), i32> {
-        if self.has_dynamic_bar1() {
+    pub fn restore_bar1_root(&mut self) -> Result<(), i32> {
+        if self.bar1_restore_pending {
             fw::Bar1Invalidate::Turing.update_bar1_root(
                 self,
                 self.info.bar1_pde,
                 self.saved_bar1_root,
                 self.info.fb_length,
             )?;
+            self.bar1_restore_pending = false;
         }
         Ok(())
     }

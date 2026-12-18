@@ -969,7 +969,7 @@ mod tests {
         let revoke = take.find("release_bar1_mappings_locked(gpu_id)").unwrap();
         assert!(lost < detach && detach < drain && drain < revoke);
         for (f, teardown) in [
-            ("fn end_with_restore(", ".teardown()"),
+            ("fn end_with_restore(", ".teardown(s)"),
             (
                 "pub(crate) fn mark_suspend_teardown_skipped(",
                 ".quarantine_skipped_teardown()",
