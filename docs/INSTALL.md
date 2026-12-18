@@ -4,6 +4,8 @@ This step-by-step guide walks through building, installing, verifying, and (if n
 
 > **Before you start:** `nvdriver` is a Linux **kernel driver** replacement. You still need the standard NVIDIA **userspace** libraries (`libcuda.so`, `nvidia-smi`, etc. — 580.178.04 is the primary verified baseline) installed from your distribution. Check [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) to confirm your GPU's current support status before installing on a primary desktop machine.
 
+> **Ubuntu + Quadro RTX 8000?** See the [experimental compute quick guide](INSTALL_UBUNTU_RTX8000.md). CUDA was verified with 580.196.07 in a VFIO guest, not on bare-metal Ubuntu.
+
 ---
 
 ## Step 1 — Install Build Prerequisites (Choose Your Distro)
@@ -13,7 +15,7 @@ This step-by-step guide walks through building, installing, verifying, and (if n
 ```sh
 sudo apt update
 sudo apt install -y \
-  build-essential git curl python3 binutils kmod zstd mokutil \
+  build-essential git curl python3 binutils kmod zstd mokutil psmisc \
   linux-headers-"$(uname -r)"
 ```
 
@@ -207,13 +209,13 @@ If stock NVIDIA currently owns the GPUs, stage the switch rather than unloading 
 ./install.sh --boot-only
 ```
 
-This builds and installs the modules and boot configuration without unbinding GPUs or reloading the current driver. Then rebuild the initramfs for the kernel you installed for and follow Step 5.
+This builds and installs the modules and boot configuration without unbinding GPUs or reloading the current driver. It requires `AUTOLOAD=1 CONFIGURE_MODPROBE=1` (the standalone defaults). It skips the live unload regardless of `UNLOAD_STOCK`; setting `UNLOAD_STOCK=0` alone also defaults `AUTOLOAD` to `0`. Follow Step 5 to rebuild the initramfs yourself before rebooting.
 
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
 |---|---|---|
-| `AUTOLOAD=0` | `AUTOLOAD=0 ./install.sh` | Trial only: do not autoload nvdriver or block stock at boot. This is also the default when `UNLOAD_STOCK=0` (or when `BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0` selects side-by-side mode). |
+| `AUTOLOAD=0` | `AUTOLOAD=0 ./install.sh` | Live trial, not boot staging: with `CONFIGURE_MODPROBE=1`, remove installer-managed autoload and stock-driver blocks. The live install still attempts to unload stock unless `UNLOAD_STOCK=0`, which also defaults `AUTOLOAD` to `0`. |
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
@@ -492,6 +494,24 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
 ## Rolling Back / Uninstalling
 
 To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver:
+
+```sh
+./uninstall.sh
+```
+
+`./uninstall.sh` tries to unload the running modules, removes script-installed modules for every kernel,
+and removes installer-managed boot settings, the udev rule, services and helpers. It leaves DKMS-managed
+modules to DKMS. Live unload checks for clients with `fuser` (`psmisc` on Debian/Ubuntu); if the check can't
+run or the module is in use, it leaves the module loaded. Set `UNLOAD=0` to skip live unload and device-alias
+cleanup, or `REMOVE_FIRMWARE=1` to also delete the pre-GSP packs under `/lib/firmware/nvidia-rs`; this doesn't
+remove stock or retained GSP images.
+
+Restore or re-enable your stock driver package if needed and remove any stock blacklist you added yourself.
+Rebuild any initramfs images you may boot (on Ubuntu/Debian, `sudo update-initramfs -u -k all`; see Step 5 for
+other distributions), then reboot.
+
+If the uninstall script is unavailable, these commands remove the common settings and modules for the running
+kernel only. Prefer the script for a complete cleanup:
 
 ```sh
 sudo systemctl disable --now nvdriver-devnodes.service 2>/dev/null || true

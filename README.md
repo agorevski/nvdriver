@@ -259,6 +259,8 @@ The Pascal desktop, workstation, and mining CUDA cells include development-branc
 
 For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
 
+For an [experimental Quadro RTX 8000 compute setup on Ubuntu](docs/INSTALL_UBUNTU_RTX8000.md), see the quick guide. CUDA was verified with 580.196.07 in a VFIO guest, not on bare-metal Ubuntu.
+
 ### Prerequisites
 - Linux `x86_64` or `arm64` (`aarch64`) with kernel headers (`/lib/modules/$(uname -r)/build`)
 - Rust toolchain with the `x86_64-unknown-none` (or `aarch64-unknown-none`) target
