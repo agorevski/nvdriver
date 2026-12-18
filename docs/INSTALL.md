@@ -197,15 +197,23 @@ What `./install.sh` does automatically:
 1. Builds `nvidia_rs.ko` (plus `nvidia_rs_drm.ko`, `nvidia_rs_modeset.ko`, `nvidia_rs_peermem.ko`, and the optional UVM/modeset compatibility bridges) and runs the static kernel-hygiene audit (`tools/check_kernel_module.py`).
 2. Signs the modules if Secure Boot is enabled.
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
-4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
+4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options, configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
-   Autoloading at boot is opt-in (`AUTOLOAD=1`): by default the installer loads the modules for the current boot only and writes no blacklist, so stock `nvidia` comes back on a reboot instead of a half-broken `nvidia_rs_drm` with `fbdev=0` and no stock driver behind it. That live rewrite does not touch the initramfs: if the image still embeds an earlier nvdriver blacklist, rebuild it before rebooting (Step 5).
+   Standalone installs default to `AUTOLOAD=1` and `pci_target=*`: nvdriver loads at boot and attempts to claim all supported NVIDIA GPUs. The installer blocks stock `nvidia*` and `nouveau` in this mode. If an NVIDIA GPU drives your display, make sure you have recovery access before rebooting; a failed handoff can leave the display blank. For a one-boot trial with stock as the fallback, use `AUTOLOAD=0`.
+
+If stock NVIDIA currently owns the GPUs, stage the switch rather than unloading the active driver:
+
+```sh
+./install.sh --boot-only
+```
+
+This builds and installs the modules and boot configuration without unbinding GPUs or reloading the current driver. Then rebuild the initramfs for the kernel you installed for and follow Step 5.
 
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
 |---|---|---|
-| `AUTOLOAD=1` | `AUTOLOAD=1 ./install.sh` | Run `nvidia_rs` as the machine's only display driver: blacklist stock `nvidia*`, point `char-major-195-*` at `nvidia_rs`, and autoload it from `/etc/modules-load.d/nvdriver.conf`. Off by default, because a reboot after a failed bring-up then comes back black: `nvidia_rs_drm` has no fbdev and the blacklist keeps stock out. |
+| `AUTOLOAD=0` | `AUTOLOAD=0 ./install.sh` | Trial only: do not autoload nvdriver or block stock at boot. This is also the default when `UNLOAD_STOCK=0` (or when `BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0` selects side-by-side mode). |
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
@@ -306,15 +314,13 @@ in {
 
 ## Step 5 — Rebuild Initramfs, Reboot & Verify
 
-The steps here depend on which mode the installer ran in, because only `AUTOLOAD=1` makes `nvidia_rs` load at boot.
-
-### Opt-in mode (`AUTOLOAD=1`)
+### Persistent mode (`AUTOLOAD=1`, the standalone default)
 
 If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebuild the initramfs before rebooting** so `/etc/modprobe.d/nvdriver.conf` takes effect during early boot and stock `nvidia` cannot claim the GPU first:
 
 - **Ubuntu / Debian / Pop!\_OS / Linux Mint:**
   ```sh
-  sudo update-initramfs -u
+  sudo update-initramfs -u -k "$(uname -r)"
   ```
 - **Fedora / Nobara / RHEL-family** (see also `contrib/rhel-5.14-boot/` for RHEL-specific notes):
   ```sh
@@ -328,9 +334,9 @@ If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebui
 
 If stock `nvidia.ko` previously initialized your GPU during the current boot, **reboot once** after rebuilding the initramfs so `nvidia_rs.ko` claims the GPU cleanly from cold boot (stock `nvidia.ko` leaves some GPUs in a state that prevents clean handoff without a reboot).
 
-### Trial mode (`AUTOLOAD=0`, the default)
+### Trial mode (`AUTOLOAD=0`)
 
-With `CONFIGURE_MODPROBE=1` (the default), the installer loaded `nvidia_rs` for the current boot only and removed the boot-time policy it manages, so a reboot **ends the trial**: stock `nvidia` initializes the GPU again and the module is not loaded. That is the intended recovery path and needs no step of its own. The installer verifies both files after the conversion and aborts if one of them still says otherwise; if a run was interrupted, rerun `./install.sh`, or check by hand:
+With `CONFIGURE_MODPROBE=1` (the default), the installer loaded `nvidia_rs` for the current boot only and removed the boot-time policy it manages, so a reboot **ends the trial**: stock `nvidia` initializes the GPU again and the module is not loaded. The installer verifies both files after the conversion and aborts if one of them still says otherwise; if a run was interrupted, rerun `AUTOLOAD=0 ./install.sh`, or check by hand:
 
 ```sh
 ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothing
@@ -341,11 +347,19 @@ With `CONFIGURE_MODPROBE=0` the installer writes no boot-time policy at all, so 
 
 The only thing to rebuild is a stale initramfs: if an earlier `AUTOLOAD=1` install embedded a blacklist for stock `nvidia` in the boot image, rebuild it with the command for your distribution above, so the blacklist is gone and the stock driver can take the card back. The live `/etc/modprobe.d/nvdriver.conf` was already rewritten by the installer; the initramfs is the copy that survives a reboot.
 
-To run the trial again after that reboot, rerun `./install.sh`; to switch to boot-time autoloading, run `AUTOLOAD=1 ./install.sh` and follow the opt-in section above.
+To run the trial again after that reboot, rerun `AUTOLOAD=0 ./install.sh`; to switch to boot-time autoloading without replacing the running driver, run `./install.sh --boot-only`.
 
 ### Verify the running driver
 
-After the opt-in reboot, or on the trial boot before it, confirm the driver is loaded and bound:
+After rebooting into the kernel you installed for (or during a trial), check which driver owns each GPU:
+
+```sh
+./install.sh --verify
+# To also detect a missing GPU, pass the expected full PCI addresses:
+./install.sh --verify 0000:01:00.0 0000:02:00.0
+```
+
+The check reads PCI sysfs only, without opening GPU device nodes. It returns nonzero if any checked GPU is absent or not bound to `nvidia_rs`; it does not prove CUDA or monitoring works.
 
 ```sh
 lsmod | grep nvidia_rs
@@ -464,11 +478,9 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
      ```
    - Stop any CUDA/LLM workloads, Docker/Podman GPU containers, or `nvtop`/`nvidia-smi` monitors.
    - If `nvidia_rs_drm` is driving your active desktop session, switch to a virtual console (`Ctrl+Alt+F3`) and stop your display manager (for example `sudo systemctl stop gdm`, `sddm`, or `lightdm`).
-3. **Rebuild and reload in place** using the same options you originally installed with (for example, keep `AUTOLOAD=1` and any custom `MODPROBE_ARGS` if you use boot-time autoloading):
+3. **Rebuild and reload in place** using the same options you originally installed with (pass `AUTOLOAD=0` to stay in trial mode, and keep any custom `MODPROBE_ARGS`):
    ```sh
    ./install.sh
-   # Or, if you use boot-time autoloading:
-   # AUTOLOAD=1 ./install.sh
    ```
    Then restart your display manager or GPU services (`sudo systemctl start gdm` / `sddm` / `lightdm`). If you use `AUTOLOAD=1` and your initramfs embeds GPU modules, rebuild the initramfs for the running kernel before you reboot (for example `sudo update-initramfs -u -k "$(uname -r)"` on Ubuntu/Debian, or the matching command in Step 5 above) so the next boot does not load the older module from the initramfs.
 4. **If you upgraded the Linux kernel at the same time** (or cannot stop the active desktop session):

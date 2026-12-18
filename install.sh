@@ -1,13 +1,67 @@
 #!/bin/bash
-# Build, sign (when Secure Boot needs it), install and reload nvdriver
+# Build, sign (when Secure Boot needs it), install and optionally reload nvdriver
 # (standalone nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko, plus
 # optional UVM/modeset bridge modules).
 #
-# Order matters: build first, so a build failure leaves the running driver
-# untouched; unload only once there is something to install; never report
-# success while the old modules are still loaded.
+# Build first so a build failure leaves the running driver untouched. A live
+# install must unload the old modules and verify the replacement it loaded.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+
+nvidia_pci_class() {
+  local dev=$1 class
+  [ -r "$dev/vendor" ] && [ -r "$dev/class" ] || return 1
+  [ "$(<"$dev/vendor")" = "0x10de" ] || return 1
+  class=$(<"$dev/class")
+  case "$class" in
+    0x0300*|0x0302*) printf '%s\n' "$class" ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_gpu_bindings() {
+  local bdf dev owner count=0 failed=0
+  local -a devices=()
+  if [ "$#" -eq 0 ]; then
+    devices=(/sys/bus/pci/devices/*)
+  else
+    for bdf; do
+      if [[ ! "$bdf" =~ ^[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+        printf 'Invalid PCI address: %s (expected domain:bus:slot.function)\n' "$bdf" >&2
+        return 2
+      fi
+      devices+=("/sys/bus/pci/devices/$bdf")
+    done
+  fi
+  for dev in "${devices[@]}"; do
+    bdf=${dev##*/}
+    if ! nvidia_pci_class "$dev" >/dev/null; then
+      if [ "$#" -ne 0 ]; then
+        printf '%s: NVIDIA GPU not detected\n' "$bdf" >&2
+        failed=1
+      fi
+      continue
+    fi
+    owner=$(readlink "$dev/driver" 2>/dev/null) || owner=unbound
+    owner=${owner##*/}
+    printf '%s: %s\n' "$bdf" "$owner"
+    [ "$owner" = nvidia_rs ] || failed=1
+    count=$((count + 1))
+  done
+  if [ "$count" -eq 0 ] && [ "$#" -eq 0 ]; then
+    echo "No NVIDIA GPUs detected." >&2
+    return 1
+  fi
+  return "$failed"
+}
+
+BOOT_ONLY=0
+case "$#:${1-}" in
+  0:) ;;
+  1:--boot-only) BOOT_ONLY=1 ;;
+  *:--verify) shift; verify_gpu_bindings "$@"; exit ;;
+  *) echo "Usage: $0 [--boot-only | --verify [BDF ...]]" >&2; exit 2 ;;
+esac
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -30,14 +84,9 @@ if [ -z "${LOAD_DESKTOP_KMS+x}" ]; then
     nv_gpu_count=0
     nv_vga_count=0
     for d in /sys/bus/pci/devices/*; do
-      [ -r "$d/vendor" ] && [ -r "$d/class" ] || continue
-      if [ "$(cat "$d/vendor" 2>/dev/null)" = "0x10de" ]; then
-        cls="$(cat "$d/class" 2>/dev/null)"
-        case "$cls" in
-          0x0300*) nv_gpu_count=$((nv_gpu_count + 1)); nv_vga_count=$((nv_vga_count + 1)) ;;
-          0x0302*) nv_gpu_count=$((nv_gpu_count + 1)) ;;
-        esac
-      fi
+      cls=$(nvidia_pci_class "$d") || continue
+      nv_gpu_count=$((nv_gpu_count + 1))
+      if [[ "$cls" = 0x0300* ]]; then nv_vga_count=$((nv_vga_count + 1)); fi
     done
     if [ "$nv_gpu_count" -gt 0 ] && [ "$nv_vga_count" -eq 0 ]; then
       LOAD_DESKTOP_KMS=0
@@ -113,14 +162,6 @@ elif saved_auto_tune_disabled; then
 else
   AUTO_TUNE=1
 fi
-# Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
-# AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
-# boot, so a reboot after a failed bring-up comes back with a working desktop instead
-# of nvidia_rs_drm with fbdev=0 (no console, no framebuffer) while the blacklist keeps
-# stock out and there is no way to see why. AUTOLOAD=1 is for a machine that runs
-# nvidia_rs as its only display driver: blacklist stock, point char-major-195-* at
-# nvidia_rs, and autoload the modules from modules-load.d.
-AUTOLOAD=${AUTOLOAD:-0}
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -129,6 +170,13 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
   else
     UNLOAD_STOCK=1
   fi
+fi
+# Standalone installs autoload at boot and block stock. Preserve trial mode when
+# keeping stock loaded unless the user explicitly requests boot-time takeover.
+AUTOLOAD=${AUTOLOAD:-$UNLOAD_STOCK}
+if [ "$BOOT_ONLY" = "1" ] && { [ "$AUTOLOAD" != "1" ] || [ "$CONFIGURE_MODPROBE" != "1" ]; }; then
+  echo "ERROR: --boot-only requires AUTOLOAD=1 and CONFIGURE_MODPROBE=1." >&2
+  exit 2
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
@@ -288,7 +336,7 @@ fi
 
 # Two installs that select opposite AUTOLOAD modes must not interleave their
 # policy writes: trial mode removes /etc/modules-load.d/nvdriver.conf, so a
-# concurrent opt-in install could leave the stock blacklist in place with
+# concurrent persistent install could leave the stock blacklist in place with
 # nothing to autoload at boot. The lock is taken before the unload phase, not
 # around the configuration writes: refusing a stale lock after the display
 # driver was already stopped and the module files replaced would leave the
@@ -325,54 +373,56 @@ if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DE
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
   # install that enables it: without the lock an all-off rerun could disable the
-  # unit right after a concurrent opt-in install enabled it.
+  # unit right after a concurrent persistent install enabled it.
   acquire_policy_lock
 fi
 
-echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
-fi
-sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
-    [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+if [ "$BOOT_ONLY" = "0" ]; then
+  echo "== unload =="
+  if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    PERSISTENCED_WAS_ACTIVE=1
+  fi
+  sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
+  sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+  for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
+    if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
   done
-fi
-if [ "$UNLOAD_STOCK" = "1" ]; then
-  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-    # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-    # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-    module_list=$(lsmod)
-    if grep -q "^$m " <<<"$module_list"; then
-      if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; the modprobe blacklist will keep it out after reboot." >&2
-      elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
-      else
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+  if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+    for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+      [ -e "$dev" ] || continue
+      printf '%s\n' "${dev##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    done
+  fi
+  if [ "$UNLOAD_STOCK" = "1" ]; then
+    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
+      # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
+      # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
+      module_list=$(lsmod)
+      if grep -q "^$m " <<<"$module_list"; then
+        if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
+          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; the modprobe blacklist will keep it out after reboot." >&2
+        elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
+          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
+        else
+          sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+        fi
       fi
-    fi
+    done
+  else
+    echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
+  fi
+  for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+    # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
+    module_list=$(lsmod)
+    if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
   done
-else
-  echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
-fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
-  # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
-done
-module_list=$(lsmod)
-if grep -q '^nvidia_rs ' <<<"$module_list"; then
-  echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
-  echo "       sudo fuser -v /dev/nvidia*" >&2
-  exit 1
+  if grep -q '^nvidia_rs ' <<<"$module_list"; then
+    echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun, or stage with ./install.sh --boot-only." >&2
+    echo "       sudo fuser -v /dev/nvidia*" >&2
+    exit 1
+  fi
 fi
 
 echo "== install =="
@@ -575,7 +625,7 @@ EOF
     # a machine that silently ignores the fallback it was promised.
     if [ -e /etc/modules-load.d/nvdriver.conf ] ||
        grep -qE '^[[:space:]]*(blacklist[[:space:]]+nvidia|install[[:space:]]+nvidia[[:space:]])' /etc/modprobe.d/nvdriver.conf; then
-      echo "ABORT: the trial configuration is only half applied (an nvdriver autoload entry or a stock nvidia blacklist is still in place). Rerun ./install.sh before rebooting." >&2
+      echo "ABORT: the trial configuration is only half applied (an nvdriver autoload entry or a stock nvidia blacklist is still in place). Rerun AUTOLOAD=0 ./install.sh before rebooting." >&2
       exit 1
     fi
     echo "note: nvidia_rs loads in this run only, and stock nvidia comes back on the next boot; pass AUTOLOAD=1 to blacklist stock and autoload nvidia_rs at boot"
@@ -603,7 +653,9 @@ SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  if [ "$BOOT_ONLY" = "0" ]; then
+    sudo udevadm control --reload-rules 2>/dev/null || true
+  fi
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -657,7 +709,10 @@ fi
 # rerun with BIND_DEV_NODES=0 disables a unit an earlier run installed.
 if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
   if [ "$BIND_DEV_NODES" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
-    sudo systemctl enable nvdriver-devnodes.service 2>/dev/null || true
+    if ! sudo systemctl enable nvdriver-devnodes.service; then
+      echo "WARN: could not enable nvdriver-devnodes.service; /dev/nvidia* may not be available at boot." >&2
+      [ "$BOOT_ONLY" = "0" ] || exit 1
+    fi
   else
     sudo systemctl disable nvdriver-devnodes.service 2>/dev/null || true
     if [ "$BIND_DEV_NODES" != "1" ]; then
@@ -743,9 +798,19 @@ fi
 
 release_policy_lock
 
+if [ "$BOOT_ONLY" = "1" ]; then
+  echo "nvdriver staged for kernel $KREL; the running driver was not changed."
+  echo "Rebuild this kernel's initramfs before rebooting (see Step 5 in docs/INSTALL.md)."
+  echo "After reboot, run ./install.sh --verify [BDF ...] to check PCI ownership without opening GPU devices."
+  exit 0
+fi
+
 echo "== reload =="
-# shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+(
+  set -f # Split options on whitespace, but pass pci_target=* literally.
+  # shellcheck disable=SC2086
+  sudo modprobe nvidia_rs $MODPROBE_ARGS
+)
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -762,10 +827,10 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
   if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
     # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
     # the verify step after the host configuration above has already been written.
-    if [ "$AUTOLOAD" = "1" ]; then
-      echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
-    elif [ "$CONFIGURE_MODPROBE" = "0" ]; then
+    if [ "$CONFIGURE_MODPROBE" = "0" ]; then
       echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them at boot once the module loading you manage yourself keeps stock nvidia out." >&2
+    elif [ "$AUTOLOAD" = "1" ]; then
+      echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
     else
       echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now, and nvdriver-devnodes.service is not enabled (AUTOLOAD=0 does not autoload nvidia_rs at boot)." >&2
       echo "      Rerun with AUTOLOAD=1 to take over at boot, or with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 on a host that keeps stock nvidia for another GPU." >&2
