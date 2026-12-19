@@ -78,11 +78,13 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
             (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
-            for bdf, vendor, cls, owner in pci:
+            for bdf, vendor, cls, owner, *device in pci:
                 dev = work / "sys/bus/pci/devices" / bdf
                 dev.mkdir(parents=True)
                 (dev / "vendor").write_text(f"{vendor}\n")
                 (dev / "class").write_text(f"{cls}\n")
+                if device:
+                    (dev / "device").write_text(f"{device[0]}\n")
                 if owner:
                     driver = work / "sys/bus/pci/drivers" / owner
                     driver.mkdir(parents=True, exist_ok=True)
@@ -197,6 +199,25 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
+
+    def test_tu102_nvlink_install_option(self):
+        tu102 = lambda bdf: (bdf, "0x10de", "0x030000", None, "0x1e30")
+        pair = (tu102("0000:67:00.0"), tu102("0000:68:00.0"))
+        cases = (
+            ("auto, one TU102", {}, (tu102("0000:67:00.0"),), []),
+            ("auto, TU102 pair", {}, pair, ["tu102_nvlink=1"]),
+            ("auto, pair of other GPUs", {}, (("0000:01:00.0", "0x10de", "0x030000", None, "0x2204"),
+                                              ("0000:02:00.0", "0x10de", "0x030000", None, "0x2204")), []),
+            ("forced off", {"TU102_NVLINK": "0"}, pair, []),
+            ("forced on", {"TU102_NVLINK": "1"}, (), ["tu102_nvlink=1"]),
+            ("explicit override", {"MODPROBE_ARGS": "pci_target=* tu102_nvlink=0"}, pair,
+             ["tu102_nvlink=1", "tu102_nvlink=0"]),
+        )
+        for name, settings, pci, expected in cases:
+            with self.subTest(name=name):
+                _, _, loaded, _, _ = self.exercise(PACKS, pci=pci, **settings)
+                self.assertEqual([arg for arg in loaded if arg.startswith("tu102_nvlink=")], expected)
+        self.exercise(PACKS, expected_rc=2, TU102_NVLINK="yes")
 
     def test_standalone_autoload_and_explicit_trial(self):
         _, _, loaded, config, autoload = self.exercise(
