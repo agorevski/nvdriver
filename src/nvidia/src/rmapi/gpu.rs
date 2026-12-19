@@ -3008,6 +3008,17 @@ impl Default for GpuProps {
 }
 
 impl GpuFacts {
+    /// Publishes the live NVLink links and the active link mask, one entry per link id.
+    pub fn set_live_nvlink(
+        &mut self,
+        mask: u32,
+        links: &[crate::gpu::nvlink::NvlinkLiveLinkInfo; 6],
+    ) {
+        self.active_nvlink_mask = mask;
+        for (dst, src) in self.nvlink_links.iter_mut().zip(links.iter()) {
+            *dst = *src;
+        }
+    }
     /// Architecture-appropriate baseline `(base_gpc_khz, boost_gpc_khz, mclk_khz)` defaults
     /// for Pre-GSP families when no live PMU/PLL reading has overridden them (#141).
     /// A zero `mclk_khz` means the memory clock is unknown until a live reading arrives.
@@ -3503,6 +3514,161 @@ fn clear(params: &mut [u8]) {
         *byte = core::hint::black_box(0);
     }
 }
+/// Active link mask of a Turing GPU whose NVLink pair the TU102 GSP pass trained; 0 otherwise.
+fn tu102_trained_mask(gpu: &GpuFacts) -> u32 {
+    let turing = crate::gpu::chip_arch::ArchFamily::from_boot0_arch(gpu.arch()[0])
+        == Some(crate::gpu::chip_arch::ArchFamily::Turing);
+    if turing {
+        gpu.active_nvlink_mask
+    } else {
+        0
+    }
+}
+
+/// Active links from `local` to `remote` that the TU102 GSP pass published for a trained Turing
+/// GPU; 0 for every other GPU, so GV100 (whose links come from its live engine) and a host with
+/// `tu102_nvlink` off see nothing here.
+pub fn gsp_nvlink_mask(gpus: &GpuTable, local: u32, remote: u32) -> u8 {
+    if local == remote || gpus.facts(local).is_none_or(|f| tu102_trained_mask(f) == 0) {
+        return 0;
+    }
+    crate::rmapi::client::SystemView::nvlink_link_mask(gpus, local, remote)
+}
+
+/// NVLink peer IDs `(a -> b, b -> a)` of a Turing pair the TU102 GSP pass trained in both
+/// directions: the lowest link to the peer (`knvlinkGetUniquePeerId_GP100`), the IDs the pass
+/// gave GSP-RM in `ENABLE_NVLINK_PEER` / `PRE_SETUP_NVLINK_PEER`.
+pub fn gsp_nvlink_peer_ids(gpus: &GpuTable, a: u32, b: u32) -> Option<(u32, u32)> {
+    let unique = crate::gpu::nvlink_gsp::unique_peer_id;
+    let ab = unique(u64::from(gsp_nvlink_mask(gpus, a, b)))?;
+    let ba = unique(u64::from(gsp_nvlink_mask(gpus, b, a)))?;
+    Some((ab, ba))
+}
+
+/// `NVLINK_GET_NVLINK_CAPS` (`0x20803001`) for a trained Turing GPU: the stock NVLink 2.2 table
+/// with the trained links as discovered, bridged and enabled.
+fn turing_nvlink_caps(mask: u32, params: &mut [u8]) -> NvStatus {
+    let mask = u64::from(mask);
+    let profile = crate::gpu::nvlink_gsp::caps_profile_for_pair(
+        crate::gpu::nvlink::NvlinkProfile::for_family(crate::gpu::chip_arch::ArchFamily::Turing),
+        mask,
+        mask,
+    );
+    crate::gpu::nvlink::encode_caps(profile, mask, mask, params)
+}
+
+/// Per-link `capsTbl` of a trained TU102 link in `_getNvlinkStatus` (580 `common_nvlinkapi.c`)
+/// [A]: P2P_SUPPORTED 0x02 | P2P_ATOMICS 0x08 (connected), SLI_BRIDGE 0x40 (bridged),
+/// SLI_BRIDGE_SENSABLE 0x80 (Turing: sensable = discovered), POWER_STATE_L0 0x100, VALID 0x1000.
+/// POWER_STATE_L2 stays clear: `knvlinkSetPowerFeatures` enables it for NVLink 2.2 only on
+/// Windows/MODS builds.
+const TURING_STATUS_LINK_CAPS: u32 = 0x0000_11ca;
+/// `NV2080_CTRL_NVLINK_STATUS_NVHS_VERSION_1_0`, the `phyVersion` stock writes for every link.
+const NVLINK_STATUS_NVHS_VERSION_1_0: u8 = 1;
+
+/// Rewrites a GV100-shaped 580 `NVLINK_GET_NVLINK_STATUS` block (13,344 bytes) into the values
+/// stock 580 reports for a trained TU102: `enabledLinkMask` and `enabledLinks` are the trained
+/// mask, links outside it are left zero (stock walks only enabled links), and each trained link
+/// carries the Turing caps, `nvlinkVersion` = `nciVersion` = NVLink 2.2 (wire 4) and
+/// `phyVersion` = NVHS 1.0. The remaining per-link fields (identities, remote link, clocks) are
+/// the shared encoder's. Clocks and `subLinkWidth` are not read from GSP-RM
+/// (`0x20800a93` is not issued), so they keep the NVLink 2.0 line rate.
+fn turing_status_overlay(mask: u32, out: &mut [u8]) {
+    let version =
+        crate::gpu::nvlink::NvlinkProfile::for_family(crate::gpu::chip_arch::ArchFamily::Turing)
+            .version
+            .wire_version();
+    crate::le::idx::put_u32(out, 0x00, mask);
+    crate::le::idx::put_u64(out, 0x10, u64::from(mask));
+    for idx in 0..crate::gpu::nvlink_gsp::PUBLISHED_LINKS {
+        let base = 0x20 + idx * 0xd0;
+        let Some(link) = out.get_mut(base..base + 0xd0) else {
+            break;
+        };
+        if mask & (1u32 << idx) == 0 {
+            crate::le::idx::zero(link);
+            continue;
+        }
+        crate::le::idx::put_u32(link, 0x00, TURING_STATUS_LINK_CAPS);
+        link[0x0f] = version;
+        link[0x10] = version;
+        link[0x11] = NVLINK_STATUS_NVHS_VERSION_1_0;
+    }
+}
+
+/// `NVLINK_GET_NVLINK_STATUS` (`0x20803002`) from the GPU's published links: the GV100 encoder
+/// with each remote GPU's PCI device ID, the trained-Turing rewrite when the TU102 pass trained
+/// this GPU, then the 595 layout (13,864 bytes) when the caller passed that size.
+pub fn nvlink_status_reply(gpus: &GpuTable, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    let Some(gpu) = gpus.facts(gpu_id) else {
+        return status::INVALID_STATE;
+    };
+    let local_pci = gpu.pci_device_id;
+    let links = gpu.nvlink_links;
+    let turing_mask = tu102_trained_mask(gpu);
+    let mut remote_pcis = [local_pci; 6];
+    for (i, link) in links.iter().enumerate() {
+        if link.active && link.remote_gpu_id != 0 {
+            if let Some(rf) = gpus.facts(link.remote_gpu_id) {
+                if rf.pci_device_id != 0 {
+                    remote_pcis[i] = rf.pci_device_id;
+                }
+            }
+        }
+    }
+    let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
+        gpu_id,
+        local_pci,
+        &links,
+        &remote_pcis,
+        params,
+    );
+    if st == status::OK && turing_mask != 0 {
+        turing_status_overlay(turing_mask, params);
+    }
+    if st == status::OK && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS {
+        let mut i = links.len();
+        while i > 0 {
+            i -= 1;
+            let src = 0x20 + i * 208;
+            let dst = 0x20 + i * 216;
+            if i > 0 {
+                crate::le::idx::copy_within(params, src, 208, dst);
+            }
+            crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
+        }
+    }
+    st
+}
+
+/// NVLink caps (`0x20803001`) and status (`0x20803002`) for a GSP-RM GPU whose Turing pair the
+/// TU102 pass trained. Both are CPU-RM controls in 580.178.04 (flags `0x10118` / `0x10108`, no
+/// ROUTE_TO_PHYSICAL), so nvdriver answers them from the published links instead of GSP-RM.
+/// `None` (forward as before) for any other GPU, command or parameter size.
+pub fn gsp_trained_nvlink_reply(
+    gpus: &GpuTable,
+    gpu_id: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> Option<NvStatus> {
+    let mask = gpus.facts(gpu_id).map_or(0, tu102_trained_mask);
+    if mask == 0 {
+        return None;
+    }
+    match cmd {
+        CMD_NVLINK_CAPS if params.len() == crate::gpu::nvlink::CAPS_PARAMS_BYTES => {
+            Some(turing_nvlink_caps(mask, params))
+        }
+        CMD_NVLINK_STATUS
+            if params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+                || params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS =>
+        {
+            Some(nvlink_status_reply(gpus, gpu_id, params))
+        }
+        _ => None,
+    }
+}
+
 /// A physical (not virtual, GPU+0xe00 clear) pre-GSP GPU for which the original builds no
 /// KernelNvlink child. Virtual GPUs, GSP-RM GPUs and chips the original's chip HAL does not
 /// map keep the GV100-shaped replies this module answered before.
@@ -9608,7 +9774,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 {
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
+                    return result;
                 }
+            }
+            // A Turing pair the TU102 GSP pass trained: `kbusCreateP2PMappingForNvlink` reports
+            // `NVBIT(peer)` for each side (`p2papiConstruct` `update_params`), the NVLink peer
+            // IDs the pass already mapped on GSP-RM.
+            if let Some((peer_a, peer_b)) = gsp_nvlink_peer_ids(self.gpus, gpu_a, gpu_b) {
+                put(params, 8, 1u32 << peer_a);
+                put(params, 12, 1u32 << peer_b);
             }
         }
         result
@@ -13219,6 +13393,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
+            // Turing with a pair trained by the opt-in GSP pass (`tu102_nvlink=1`): the Turing
+            // caps with the trained link mask. Without one, the generic arm below answers.
+            CMD_NVLINK_CAPS if tu102_trained_mask(gpu) != 0 => {
+                turing_nvlink_caps(tu102_trained_mask(gpu), params)
+            }
             CMD_NVLINK_CAPS => {
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
                     crate::gpu::chip_arch::ArchFamily::Volta,
@@ -13226,42 +13405,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let link_mask = (1u64 << profile.max_links) - 1;
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
-            CMD_NVLINK_STATUS => {
-                let local_pci = gpu.pci_device_id;
-                let links = gpu.nvlink_links;
-                let mut remote_pcis = [local_pci; 6];
-                for (i, link) in links.iter().enumerate() {
-                    if link.active && link.remote_gpu_id != 0 {
-                        if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
-                            if rf.pci_device_id != 0 {
-                                remote_pcis[i] = rf.pci_device_id;
-                            }
-                        }
-                    }
-                }
-                let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
-                    entry.gpu_id,
-                    local_pci,
-                    &links,
-                    &remote_pcis,
-                    params,
-                );
-                if st == status::OK
-                    && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
-                {
-                    let mut i = links.len();
-                    while i > 0 {
-                        i -= 1;
-                        let src = 0x20 + i * 208;
-                        let dst = 0x20 + i * 216;
-                        if i > 0 {
-                            crate::le::idx::copy_within(params, src, 208, dst);
-                        }
-                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
-                    }
-                }
-                st
-            }
+            CMD_NVLINK_STATUS => nvlink_status_reply(self.gpus, entry.gpu_id, params),
             // 0x20809001 `_nv057541rm` [A][O]: NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 bytes).
             CMD_CLK_GET_DOMAINS => {
                 if params.len() < 8 {

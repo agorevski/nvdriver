@@ -1008,6 +1008,9 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_ext_ambiguous_policy: u8,
     laptop_tgp_ext_ambiguous_gen: u32,
     laptop_tgp_ext_ambiguous_mw: u32,
+    /// This GPU has NVLink links the opt-in `tu102_nvlink` pass trained and published (zeroed: false).
+    /// Kept here so control shaping (`ga10x_objects::kernel_view`) needs no access to the RM node.
+    pub nvlink_trained: bool,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -2372,6 +2375,48 @@ impl Ga10xGpu {
     pub(crate) fn internal_control_status(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         self.rm_control(c, s, cmd, params)
+    }
+
+    /// Like `internal_control_status`, but also reports whether GSP-RM copied the full parameter
+    /// block back (`copied_back`), so a truncated reply is not mistaken for a valid one.
+    #[inline(never)]
+    pub(crate) fn internal_control_copyback(
+        &mut self,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        self.rm_control_with_copyback(c, s, cmd, params)
+    }
+
+    /// A control on GSP-RM's internal subdevice whose block is too large for a stack frame. The
+    /// block lives in the GSP scratch window: `encode` fills the zeroed input, and `read` sees the
+    /// reply only when GSP-RM answers OK. Returns the RM status.
+    #[inline(never)]
+    pub(crate) fn internal_control_block(
+        &mut self,
+        cmd: u32,
+        len: usize,
+        encode: &mut dyn FnMut(&mut [u8]) -> nv_rs_abi::NvStatus,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<u32, i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        match self.rm_control_in_scratch(c, s, cmd, len, |b| {
+            nv_rs_core::le::idx::zero(b);
+            match encode(b) {
+                nv_rs_abi::NvStatus::OK => Ok(()),
+                nv_rs_abi::NvStatus(st) => Err(st),
+            }
+        }) {
+            Ok((0, Some(reply))) => {
+                read(reply);
+                Ok(0)
+            }
+            // OK with a short copy-back: `read` never saw a reply, so this is not a success.
+            Ok((0, None)) if len > 0 => Err(EIO),
+            Ok((st, _)) => Ok(st),
+            Err((e, _)) => Err(e),
+        }
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
@@ -5842,6 +5887,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
 /// or `Err(EIO)` when teardown failed to confirm stop or the slot remains quarantined.
 #[inline(never)]
 pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
+    crate::tu102_nvlink::forget_gpu_locked(gpu_id);
     end_with_restore(
         gpu_id,
         removing,
@@ -5959,6 +6005,8 @@ fn end_with_restore(
 /// Caller holds the RM API node lock.
 #[inline(never)]
 pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
+    // A lost GPU's NVLink peers must stop routing to it, as in `end`.
+    crate::tu102_nvlink::forget_gpu_locked(gpu_id);
     for s in SLOTS.iter() {
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;

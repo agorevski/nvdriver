@@ -137,6 +137,7 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
 extern size_t nv_rs_rmapi_reserve_build_version(void);
 extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
+extern void nv_rs_rmapi_gpu_attached(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(void *node, u32 minor, u32 index, bool *optional);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
@@ -10043,6 +10044,10 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     context->generation = node->generation;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
+    /* With the GPU attached (it has its RM instance) and the lock still held: the opt-in TU102
+     * NVLink pass issues GSP-RM controls, which this lock serializes. */
+    if (!result)
+        nv_rs_rmapi_gpu_attached(nv_rs_rmapi_state, gpu);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -12988,6 +12993,9 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+    /* As in nv_rs_rmapi_gpu_open_index: the attached GPU's TU102 NVLink pass, lock held. */
+    if (!result)
+        nv_rs_rmapi_gpu_attached(nv_rs_rmapi_state, (u32)minor);
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
 }

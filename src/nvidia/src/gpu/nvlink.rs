@@ -31,6 +31,19 @@ pub struct NvlinkProfile {
     pub caps_tbl: u32,
 }
 
+impl NvlinkVersion {
+    /// The version byte written into the caps and status words. NVLink 2.2 (Turing only, reached
+    /// only via `for_family(Turing)`) uses the stock 580 `_nv047202rm` value 4 (`0x04040404`).
+    /// Every other variant keeps the enum discriminant so Pascal/Volta/Ampere/Hopper/Blackwell
+    /// output is unchanged. Those families were not verified against stock for this byte.
+    pub const fn wire_version(self) -> u8 {
+        match self {
+            NvlinkVersion::V2_2 => 4,
+            other => other as u8,
+        }
+    }
+}
+
 impl NvlinkProfile {
     /// Exact `_nv047202rm` (`NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS`, `0x20803001`) `capsTbl`
     /// bitmask for a given NVLink protocol version when `bEnabled` (`KernelNvlink+0x288`) is set.
@@ -42,8 +55,12 @@ impl NvlinkProfile {
         };
         let mut hi: u32 = match version {
             NvlinkVersion::None => 0,
-            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 | NvlinkVersion::V2_2 => 0x01,
-            NvlinkVersion::V3_0 | NvlinkVersion::V3_1 | NvlinkVersion::V4_0 => 0x05,
+            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 => 0x01,
+            // V2_2 takes the stock 580 version-4 arm; only Turing constructs it.
+            NvlinkVersion::V2_2
+            | NvlinkVersion::V3_0
+            | NvlinkVersion::V3_1
+            | NvlinkVersion::V4_0 => 0x05,
             NvlinkVersion::V5_0 => 0x03,
         };
         if enabled {
@@ -126,7 +143,7 @@ pub fn encode_caps(
     for b in out.iter_mut() {
         *b = core::hint::black_box(0);
     }
-    let ver = profile.version as u8;
+    let ver = profile.version.wire_version();
     let ver_word = u32::from_le_bytes([ver, ver, ver, ver]);
     let put32 = |buf: &mut [u8], off: usize, v: u32| {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -733,6 +750,38 @@ mod tests {
         let mut out = [0; CAPS_PARAMS_BYTES];
         assert_eq!(encode_caps(profile, 0, 0, &mut out), NvStatus::OK);
         assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+    }
+
+    #[test]
+    fn non_turing_versions_keep_enum_discriminant_wire_byte() {
+        for v in [
+            NvlinkVersion::None,
+            NvlinkVersion::V1_0,
+            NvlinkVersion::V2_0,
+            NvlinkVersion::V3_0,
+            NvlinkVersion::V3_1,
+            NvlinkVersion::V4_0,
+            NvlinkVersion::V5_0,
+        ] {
+            assert_eq!(v.wire_version(), v as u8, "{v:?}");
+        }
+        assert_eq!(NvlinkVersion::V3_0.wire_version(), 4);
+        assert_eq!(NvlinkVersion::V5_0.wire_version(), 7);
+        let profile = NvlinkProfile::for_family(ArchFamily::Ampere);
+        let mut buf = [0u8; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0x3, 0x3, &mut buf), NvStatus::OK);
+        assert_eq!(&buf[4..8], &[4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn turing_nvlink_2_2_caps_use_wire_version_4() {
+        let profile = NvlinkProfile::for_family(ArchFamily::Turing);
+        assert_eq!(profile.version.wire_version(), 4);
+        assert_eq!(profile.caps_tbl, 0x151f);
+        let mut buf = [0u8; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0x3, 0x3, &mut buf), NvStatus::OK);
+        assert_eq!(&buf[0..4], &0x151fu32.to_le_bytes());
+        assert_eq!(&buf[4..8], &[4, 4, 4, 4]);
     }
 
     #[test]

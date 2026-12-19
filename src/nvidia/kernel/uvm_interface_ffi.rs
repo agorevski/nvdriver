@@ -3218,8 +3218,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
                         cached = false;
                         let has_nvlink =
-                            crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
-                                && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
+                            crate::rmapi_node::nvlink_reciprocal(vas_gpu_id, mem_gpu_id);
                         prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
                     let kind = if is_peer_vram {
@@ -4505,6 +4504,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        // The trained-NVLink facts of GSP-RM GPUs are published under the node lock; take it, as
+        // `nv_rs_uvm_iface_p2p_object_create` does through `setup_p2p_mailbox_pair`.
+        let _node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
         let (peer_a, peer_b, nvlink_links, pcie_ok) =
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {

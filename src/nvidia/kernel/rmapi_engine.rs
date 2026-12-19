@@ -12965,6 +12965,12 @@ impl Engine for LiveEnginePool {
         bar0_b: u64,
         bar1_b: u64,
     ) -> Option<(u8, u8)> {
+        // A mailbox exists only between GPUs this pool owns (GV100). Returning before
+        // `p2p_transport_allowed` also keeps a GSP-RM pair from reaching its RM-node fallback
+        // while the caller (`Bound::p2p`) holds the node's GPU table mutably.
+        if self.by_gpu(gpu_a).is_none() || self.by_gpu(gpu_b).is_none() {
+            return None;
+        }
         if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
             return None;
         }
