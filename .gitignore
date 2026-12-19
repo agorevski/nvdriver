@@ -37,3 +37,6 @@ __pycache__/
 /captures/*.stdout
 /captures/*.stderr
 reports/ac-unplug-stock/
+
+# llama_turing_2gpu benchmark run outputs (tools/llama_turing_2gpu_bench.py)
+/artifacts/
